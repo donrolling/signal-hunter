@@ -2,7 +2,7 @@
 
 # Signal Hunter
 
-Find samples and clips by what's said. Add audio or video from your drive, any URL, or archive.org; Signal Hunter transcribes it with Whisper, then you search, scrub and export WAVs (or MP4s) for your DAW.
+Find samples and clips by what's said. Add audio or video from your drive, any URL, or archive.org; when you're ready, Signal Hunter transcribes it with Whisper, then you search, scrub and export WAVs (or MP4s) for your DAW.
 
 **[Download for Ableton Live (Windows / Mac)](https://github.com/donrolling/signal-hunter/releases/latest)**
 
@@ -26,11 +26,15 @@ The first time you add something, Signal Hunter asks where to keep your files (`
 
 ## Adding sources
 
-The server downloads and transcribes in the background; each import shows its progress under the add box, and the new source appears in the source picker when it's done.
+The server downloads in the background; each import shows its progress under the add box, and the new source appears in the source picker when it's done. New sources are not transcribed until you ask, so you can keep adding sources or working on your track:
+
+- **Transcribe** next to a source in the source picker (or above an untranscribed source's list) transcribes that one.
+- **Transcribe all (N)** queues every source that has no transcript yet. They run one at a time, alongside any downloads.
+- Until it's transcribed, a source lists 30-second rows: you can listen to it and export from it, but not search it.
 
 - **Drop** audio or video files anywhere on the page, or click **Browse…**
 - **Paste** a local file path (quotes from *Copy as path* are fine) or any direct audio/video URL.
-- **Free sources** (optional) searches archive.org (public-domain radio, films, newsreels), Wikimedia Commons (freely licensed; some files ask for credit) and NASA's image and video library (public domain). Open a result and click **Add** on the files you want. Turn sources on or off in Settings. Pasting an archive.org link works too; for big collections, add a word from the file names after the link (`https://archive.org/details/OTRR_X_Minus_One_Singles MarsIsHeaven`).
+- **Free sources** (optional) searches archive.org (public-domain radio, films, newsreels), Wikimedia Commons (freely licensed; some files ask for credit) and NASA's image and video library (public domain). Open a result, click ▶ to listen to a minute of a file without downloading it (**+1 min** skips ahead), and click **Add** on the files you want. Turn sources on or off in Settings. Pasting an archive.org link works too; for big collections, add a word from the file names after the link (`https://archive.org/details/OTRR_X_Minus_One_Singles MarsIsHeaven`).
 
 ## Finding and exporting
 

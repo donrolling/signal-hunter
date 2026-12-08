@@ -261,7 +261,7 @@ const ASR_THREADS = Math.max(1, Math.floor(os.cpus().length / 4))
 try { os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL) } catch {}
 
 let asr = null
-async function transcribe(paths, say) {
+async function transcribe(p, say) {  // one source -> <name>.json next to it
   if (!asr) {  // load once; it's slow
     say('loading the speech model (the first run downloads ~250 MB)')
     const { pipeline, env } = await import('@huggingface/transformers')
@@ -271,56 +271,73 @@ async function transcribe(paths, say) {
       session_options: { intraOpNumThreads: ASR_THREADS, interOpNumThreads: 1 },
     })
   }
-  for (const p of paths) {
-    const j = jsonOf(p)
-    if (fs.existsSync(j)) continue
-    say(`reading ${path.basename(p)}`)
-    const raw = await ffmpeg([...decode(p), '-f', 'f32le', '-'])
-    const audio = new Float32Array(raw.buffer, raw.byteOffset, raw.length / 4), dur = Math.max(audio.length / 16000, 1)
-    // ponytail: 2-minute blocks give progress ticks; a line spanning a block edge gets split in two
-    const BLOCK = 120 * 16000, out = []
-    for (let i = 0; i < audio.length; i += BLOCK) {
-      say(`transcribing ${path.basename(p)}`, Math.min(1, i / 16000 / dur))
-      const r = await asr(audio.subarray(i, i + BLOCK), { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true })
-      for (const c of r.chunks) {
-        const text = c.text.trim(), [a, b] = c.timestamp
-        if (text) out.push({ start: +(i / 16000 + a).toFixed(2), end: +(i / 16000 + (b ?? a + 2)).toFixed(2), text })
-      }
+  const j = jsonOf(p)
+  if (fs.existsSync(j)) return json(j)
+  say('reading the audio')
+  const raw = await ffmpeg([...decode(p), '-f', 'f32le', '-'])
+  const audio = new Float32Array(raw.buffer, raw.byteOffset, raw.length / 4), dur = Math.max(audio.length / 16000, 1)
+  // ponytail: 2-minute blocks give progress ticks; a line spanning a block edge gets split in two
+  const BLOCK = 120 * 16000, out = []
+  for (let i = 0; i < audio.length; i += BLOCK) {
+    say('transcribing', Math.min(1, i / 16000 / dur))
+    const r = await asr(audio.subarray(i, i + BLOCK), { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true })
+    for (const c of r.chunks) {
+      const text = c.text.trim(), [a, b] = c.timestamp
+      if (text) out.push({ start: +(i / 16000 + a).toFixed(2), end: +(i / 16000 + (b ?? a + 2)).toFixed(2), text })
     }
-    fs.writeFileSync(j, JSON.stringify(out, null, 1))
   }
+  if (!fs.existsSync(p)) throw new Oops('the source was deleted while it was being transcribed')
+  fs.writeFileSync(j, JSON.stringify(out, null, 1))
+  return out
 }
 
-// ---------- background imports (one at a time: transcription already uses every core) ----------
+// ---------- background jobs ----------
+// Two lanes, each one job at a time, running side by side: imports (downloads, copies) and transcriptions
+// (slow, and already uses several cores). Adding sources never waits on a transcription, and nothing is
+// transcribed until the user asks for it.
 
-const JOBS = [], queue = []
-let nextId = 1, busy = false
+const JOBS = []
+let nextId = 1
+const active = j => j.state === 'queued' || j.state === 'working'
 
-function enqueue(label, getPaths) {
-  const job = { id: nextId++, label, state: 'queued', msg: 'waiting for the one ahead', progress: null }
-  JOBS.push(job); queue.push([job, getPaths]); work()
+function lane() {
+  const waiting = []
+  let busy = false
+  return async (job, run) => {
+    waiting.push([job, run])
+    if (busy) return
+    busy = true
+    while (waiting.length) {
+      const [j, r] = waiting.shift()
+      j.state = 'working'
+      const say = (msg, progress = null) => Object.assign(j, { msg, progress })
+      say('starting')
+      try { Object.assign(j, { state: 'done', progress: 1 }, await r(say)) }
+      catch (e) { Object.assign(j, { state: 'error', msg: e.message, progress: null }) }
+      status()
+    }
+    busy = false
+  }
+}
+const importLane = lane(), transcribeLane = lane()
+
+function enqueue(run, fields) {
+  const job = { id: nextId++, state: 'queued', msg: 'waiting for the one ahead', progress: null, ...fields }
+  JOBS.push(job); run(job)
   return job
 }
+const addSource = (label, getPaths) => enqueue(job => importLane(job, async say => {
+  const episodes = (await getPaths(say)).map(p => path.basename(p))
+  const todo = episodes.filter(n => !fs.existsSync(jsonOf(path.join(LIB, n)))).length
+  return { episodes, msg: (episodes.length > 1 ? `added ${episodes.length} files` : 'added') + (todo ? ' · not transcribed yet' : '') }
+}), { kind: 'import', label })
 
-async function work() {
-  if (busy) return
-  busy = true
-  while (queue.length) {
-    const [job, getPaths] = queue.shift()
-    job.state = 'working'
-    const say = (msg, progress = null) => Object.assign(job, { msg, progress })
-    say('starting')
-    try {
-      const paths = await getPaths(say)
-      await transcribe(paths, say)
-      const lines = paths.reduce((n, p) => n + json(jsonOf(p)).length, 0)
-      Object.assign(job, { state: 'done', msg: `added, ${lines} lines`, progress: 1, episodes: paths.map(p => path.basename(p)) })
-    } catch (e) {
-      Object.assign(job, { state: 'error', msg: e.message, progress: null })
-    }
-    status()
-  }
-  busy = false
+function transcribeSource(name) {  // queues one source; asking again while it's queued or running is a no-op
+  const pending = JOBS.find(j => j.kind === 'transcribe' && j.episodes[0] === name && active(j))
+  if (pending) return pending
+  const p = path.join(LIB, name)
+  return enqueue(job => transcribeLane(job, async say => ({ msg: `transcribed, ${(await transcribe(p, say)).length} lines` })),
+    { kind: 'transcribe', label: name, episodes: [name] })
 }
 
 // ---------- server ----------
@@ -336,7 +353,9 @@ async function duration(p) {
   return durations.get(key)
 }
 
-const sources = () => !LIB ? [] : fs.readdirSync(LIB).filter(f => MEDIA_EXT.has(ext(f)) && fs.existsSync(jsonOf(path.join(LIB, f)))).sort()
+// every finished file in the library, transcribed or not (downloads land as <name>.part until they finish)
+const sources = () => !LIB ? [] : fs.readdirSync(LIB).filter(f => MEDIA_EXT.has(ext(f))).sort()
+const transcribed = n => fs.existsSync(jsonOf(path.join(LIB, n)))
 const source = name => sources().includes(name) ? path.join(LIB, name) : null  // whitelist: no path traversal
 
 function send(res, body, type = 'application/json', code = 200) {
@@ -355,7 +374,7 @@ async function handle(req, res) {
     if (u.pathname === '/api/library') {
       const tags = LIB ? readTags() : {}
       return send(res, await Promise.all(sources().map(async n => ({ name: n, video: VIDEO_EXT.has(ext(n)), tags: tags[n] || [],
-        duration: await duration(path.join(LIB, n)), segments: json(jsonOf(path.join(LIB, n))) }))))
+        duration: await duration(path.join(LIB, n)), transcribed: transcribed(n), segments: transcribed(n) ? json(jsonOf(path.join(LIB, n))) : [] }))))
     }
     if (u.pathname === '/api/clip') {  // small preview window: wav for audio, low-res WebM for video
       const p = source(q.ep || ''); if (!p) return fail(res, 'unknown source', 404)
@@ -370,7 +389,18 @@ async function handle(req, res) {
     if (u.pathname === '/api/exports') return send(res, !EXP() ? [] : fs.readdirSync(EXP()).filter(f => ['.wav', '.mp4'].includes(ext(f))).sort())
     if (u.pathname === '/api/settings')
       return send(res, { ...settings(), exportDir: EXP(), suggested: SUGGESTED, settingsFile: SETTINGS, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, blurb: p.blurb })) })
-    if (u.pathname === '/api/jobs') return send(res, JOBS.slice(-20))
+    // every queued or running job (a "Transcribe all" can queue many), plus the most recent finished ones
+    if (u.pathname === '/api/jobs') return send(res, JOBS.filter((j, i) => active(j) || i >= JOBS.length - 20))
+    if (u.pathname === '/api/free/preview') {  // listen before downloading: up to a minute, transcoded to Opus as it streams
+      if (!/^https?:\/\//i.test(q.url || '')) return fail(res, 'bad url')
+      const p = spawn(FFMPEG, ['-v', 'error', '-protocol_whitelist', 'http,https,tcp,tls,crypto', '-user_agent', UA['User-Agent'],
+        '-ss', String(Math.max(0, +q.start || 0)), ...srcArgs(q.url), '-t', '60', '-vn', '-ac', '2', '-ar', '48000',
+        '-c:a', 'libopus', '-b:a', '96k', '-f', 'webm', '-'])
+      res.writeHead(200, { 'Content-Type': 'audio/webm', 'Cache-Control': 'no-store' })
+      p.stdout.pipe(res); p.on('error', () => res.end())
+      res.on('close', () => p.kill())  // the page stopped listening: don't keep downloading
+      return
+    }
     const prov = PROVIDERS[q.src]
     try {  // optional free-source browser
       if (prov && u.pathname === '/api/free/search') return send(res, await prov.search(q.q || '', q.kind || '', +q.page || 1))
@@ -382,14 +412,14 @@ async function handle(req, res) {
   }
 
   // nothing can be added before the user has said where files go (the page asks first; this is the backstop)
-  if (!LIB && ['/api/upload', '/api/add', '/api/export', '/api/tags'].includes(u.pathname))
+  if (!LIB && ['/api/upload', '/api/add', '/api/export', '/api/tags', '/api/transcribe'].includes(u.pathname))
     return fail(res, 'choose where Signal Hunter keeps your files first (Settings)', 409)
   if (u.pathname === '/api/upload') {  // dropped/browsed file: raw body, ?name=<original file name>
     const name = q.name || ''
     if (!MEDIA_EXT.has(ext(name))) return fail(res, `not an audio/video file: ${name}`)
     const dst = path.join(LIB, slug(stem(name)) + ext(name))
     await new Promise((ok, no) => req.pipe(fs.createWriteStream(dst)).on('finish', ok).on('error', no))  // stream: videos can be big
-    return send(res, enqueue(name, async () => [dst]))
+    return send(res, addSource(name, async () => [dst]))
   }
   const d = JSON.parse((await readBody(req)).toString() || '{}')
   if (u.pathname === '/api/add') {  // pasted URL, archive.org id (+ optional filter word), or local path
@@ -397,7 +427,12 @@ async function handle(req, res) {
     if (!src) return fail(res, 'paste a URL or file path')
     if (!fs.existsSync(src) && /\s/.test(src)) [src, match] = [src.split(/\s+/)[0], src.split(/\s+/).slice(1).join(' ')]
     const label = src.replace(/[\\/]+$/, '').split(/[\\/]/).pop() + (match ? ` (${match})` : '')
-    return send(res, enqueue(label, say => fetchSrc(src, match, say)))
+    return send(res, addSource(label, say => fetchSrc(src, match, say)))
+  }
+  if (u.pathname === '/api/transcribe') {  // {ep} for one source, {all: true} for every source without a transcript
+    if (d.all) return send(res, sources().filter(n => !transcribed(n)).map(transcribeSource))
+    const p = source(d.ep || ''); if (!p) return fail(res, 'unknown source', 404)
+    return send(res, [transcribeSource(path.basename(p))])
   }
   if (u.pathname === '/api/settings') {
     try { return send(res, saveSettings(d)) } catch (e) { return fail(res, e instanceof Oops ? e.message : `can't use that folder: ${e.message}`) }
@@ -440,8 +475,8 @@ async function handle(req, res) {
 let lastStatus = '', blocked = false
 function status() {  // shown on the Live device's panel; only on change, so "Sent …" stays up until then
   if (!Max || blocked) return
-  const working = JOBS.find(j => j.state === 'working')
-  const s = working ? `Importing ${working.label}…` : !LIB ? 'Ready · open it to choose a folder' : `Ready · ${sources().length} sources`
+  const im = JOBS.find(j => j.kind === 'import' && j.state === 'working'), tr = JOBS.find(j => j.kind === 'transcribe' && j.state === 'working')
+  const s = im || tr ? [im && `Importing ${im.label}`, tr && `Transcribing ${tr.label}`].filter(Boolean).join(' · ') + '…' : !LIB ? 'Ready · open it to choose a folder' : `Ready · ${sources().length} sources`
   if (s !== lastStatus) Max.outlet('status', lastStatus = s)
 }
 
@@ -471,12 +506,8 @@ http.createServer((req, res) => handle(req, res).catch(e => fail(res, e.message,
   })
   .listen(port, '127.0.0.1', () => {
     console.log(`Signal Hunter: http://localhost:${port}  (data: ${DATA || 'not chosen yet'})`)
-    // finish imports cut short last time (Live closed, device removed): files without a transcript yet
-    for (const f of LIB ? fs.readdirSync(LIB) : []) {
-      const p = path.join(LIB, f)
-      if (f.endsWith('.part')) fs.rmSync(p, { force: true })
-      else if (MEDIA_EXT.has(ext(f)) && !fs.existsSync(jsonOf(p))) enqueue(f, async () => [p])
-    }
+    // downloads cut short last time (Live closed, device removed) never finished: drop them
+    for (const f of LIB ? fs.readdirSync(LIB) : []) if (f.endsWith('.part')) fs.rmSync(path.join(LIB, f), { force: true })
     status(); openPage()
   })
 function portTaken() {

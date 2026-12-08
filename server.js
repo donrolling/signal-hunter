@@ -255,14 +255,21 @@ async function fetchSrc(src, match, say) {
   return out
 }
 
+// We share the machine with Live's audio engine: by default ONNX takes every core at normal priority,
+// which starves Live into dropouts and hangs. Use a quarter of the cores and yield to everything else.
+const ASR_THREADS = Math.max(1, Math.floor(os.cpus().length / 4))
+try { os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL) } catch {}
+
 let asr = null
 async function transcribe(paths, say) {
   if (!asr) {  // load once; it's slow
     say('loading the speech model (the first run downloads ~250 MB)')
     const { pipeline, env } = await import('@huggingface/transformers')
     env.cacheDir = MODELS
-    asr = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-small.en',
-      { dtype: { encoder_model: 'q8', decoder_model_merged: 'q8' } })
+    asr = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-small.en', {
+      dtype: { encoder_model: 'q8', decoder_model_merged: 'q8' },
+      session_options: { intraOpNumThreads: ASR_THREADS, interOpNumThreads: 1 },
+    })
   }
   for (const p of paths) {
     const j = jsonOf(p)

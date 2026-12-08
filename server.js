@@ -1,6 +1,6 @@
 // Signal Hunter: find samples and clips by what is said.
 //
-// Runs inside the Live device (Max's node.script starts it) or on its own:  node server.js [--port 8765]
+// Runs inside the Live device (Max's node.script starts it) or on its own:  node server.js [--port 47613]
 // Library: <data>/library/<name>.<ext> + <name>.json (Whisper segments). Exports: <data>/exports/.
 // <data> is the folder the user picks on first use (SIGNAL_HUNTER_DATA overrides it); settings live in the OS config folder.
 const http = require('http'), fs = require('fs'), os = require('os'), path = require('path')
@@ -344,6 +344,7 @@ async function handle(req, res) {
   const u = new URL(req.url, 'http://x'), q = Object.fromEntries(u.searchParams)
   if (req.method === 'GET') {
     if (u.pathname === '/') return send(res, fs.readFileSync(path.join(__dirname, 'index.html')), 'text/html; charset=utf-8')
+    if (u.pathname === '/api/whoami') return send(res, { app: 'signal-hunter' })  // lets a second copy tell us from another app on the port
     if (u.pathname === '/api/library') {
       const tags = LIB ? readTags() : {}
       return send(res, await Promise.all(sources().map(async n => ({ name: n, video: VIDEO_EXT.has(ext(n)), tags: tags[n] || [],
@@ -429,25 +430,37 @@ async function handle(req, res) {
   send(res, { file: path.basename(dst), path: dst })
 }
 
-let lastStatus = ''
+let lastStatus = '', blocked = false
 function status() {  // shown on the Live device's panel; only on change, so "Sent …" stays up until then
-  if (!Max) return
+  if (!Max || blocked) return
   const working = JOBS.find(j => j.state === 'working')
   const s = working ? `Importing ${working.label}…` : !LIB ? 'Ready · open it to choose a folder' : `Ready · ${sources().length} sources`
   if (s !== lastStatus) Max.outlet('status', lastStatus = s)
 }
 
-const port = +(process.argv[process.argv.indexOf('--port') + 1] || 0) || 8765
+// not 8765: Logitech Options+ (LogiPluginService) holds http://localhost:8765/ on many Windows machines
+const port = +(process.argv[process.argv.indexOf('--port') + 1] || 0) || 47613
 // the standalone launchers pass --open: show the page in the default browser once the server is up
 const openPage = () => process.argv.includes('--open') && openFolder(`http://localhost:${port}`)
 useData(settings().dataDir)
 http.createServer((req, res) => handle(req, res).catch(e => fail(res, e.message, 500)))
   .on('error', e => {
+    if (e.code === 'EACCES') return portTaken()  // Windows: the port is reserved for another app (netsh excludedportrange)
     if (e.code !== 'EADDRINUSE') throw e
-    // another Signal Hunter (a second device, or a terminal) already serves this port: the page works either way
-    console.log(`port ${port} is already in use; using the server that's running`)
-    Max?.outlet('status', 'Ready (shared with another Signal Hunter)')
-    openPage()
+    // another Signal Hunter (a second device, or a terminal) may already serve this port: then the page works
+    // either way. If some other app holds it, say so instead of showing that app's pages in the window.
+    http.get({ host: '127.0.0.1', port, path: '/api/whoami', timeout: 2000 }, r => {
+      let b = ''
+      r.on('data', d => b += d).on('end', () => {
+        let ours = false
+        try { ours = JSON.parse(b).app === 'signal-hunter' } catch {}
+        if (ours) {
+          console.log(`port ${port} is already in use; using the Signal Hunter that's running`)
+          Max?.outlet('status', 'Ready (shared with another Signal Hunter)')
+          openPage()
+        } else portTaken()
+      })
+    }).on('error', portTaken).on('timeout', function () { this.destroy() })
   })
   .listen(port, '127.0.0.1', () => {
     console.log(`Signal Hunter: http://localhost:${port}  (data: ${DATA || 'not chosen yet'})`)
@@ -459,4 +472,9 @@ http.createServer((req, res) => handle(req, res).catch(e => fail(res, e.message,
     }
     status(); openPage()
   })
+function portTaken() {
+  blocked = true
+  console.error(`port ${port} is used by another app; start Signal Hunter with --port <another port>`)
+  Max?.outlet('status', `Port ${port} is used by another app`)
+}
 setInterval(status, 2000).unref()

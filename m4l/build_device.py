@@ -2,7 +2,7 @@
 
 The device passes audio through untouched and starts the Signal Hunter server itself
 (node.script server.js: Node for Max ships with Live Suite, so nothing else to install).
-"Open Signal Hunter" pops up a window with the page (jweb -> http://localhost:8765/?live=1).
+"Open Signal Hunter" pops up a window with the page (jweb -> http://localhost:47613/?live=1).
 The page's "Send to Live" exports a WAV and sends "locate" then "clip <path>" out of jweb;
 the patch then calls ClipSlot.create_audio_clip(path) on Live's highlighted clip slot (Live 12+).
 
@@ -12,7 +12,7 @@ Run: python m4l/build_device.py
 import json, struct
 from pathlib import Path
 
-URL = "http://localhost:8765/?live=1"
+URL = "http://localhost:47613/?live=1"
 BG = [0.059, 0.067, 0.082, 1.0]       # the page's --bg
 RAISE = [0.13, 0.145, 0.176, 1.0]
 ACCENT = [0.941, 0.706, 0.298, 1.0]
